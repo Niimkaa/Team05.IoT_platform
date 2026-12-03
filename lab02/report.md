@@ -9,7 +9,7 @@
 |---|---|
 | O. Nyambileg | тайлан |
 |P.Zoljargal |revocation туршилт|
-| E. Khash-Erdene | Registry хэмжилт, OTA rollout|
+| B.Sugarmaa | Registry хэмжилт, OTA rollout|
 
 **Git commit:** `09480e0`  
 **Commit message:** `Лаб 2: бүртгэл, mTLS, OTA, canary тараалт`  
