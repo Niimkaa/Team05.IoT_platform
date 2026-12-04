@@ -1,0 +1,23 @@
+{
+  "run_id": "uplink60cleanboth",
+  "via": "edge",
+  "sent_ok": 1761,
+  "stored": 1761,
+  "lost": 0,
+  "loss_pct": 0.0,
+  "gaps": [],
+  "cut_down_events": 0,
+  "cut_down_seconds": 0,
+  "sent_while_cut_down": 0,
+  "lost_while_cut_down": 0,
+  "loss_pct_while_cut_down": 0.0,
+  "sent_while_cut_up": 1761,
+  "lost_while_cut_up": 0,
+  "loss_pct_while_cut_up": 0.0,
+  "mttr_s": null,
+  "mttr_per_cut_s": [],
+  "disconnects": 6,
+  "reconnects": 1,
+  "publish_failed": 3,
+  "qos": 1
+}
