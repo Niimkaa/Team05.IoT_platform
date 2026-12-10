@@ -1,0 +1,32 @@
+{
+  "run_id": "uplink60clean2",
+  "via": "edge",
+  "sent_ok": 1784,
+  "stored": 1600,
+  "lost": 184,
+  "loss_pct": 10.314,
+  "gaps": [
+    {
+      "from": 1600,
+      "to": 1783,
+      "count": 184,
+      "seconds": 18.4
+    }
+  ],
+  "cut_down_events": 2,
+  "cut_down_seconds": 243.6,
+  "sent_while_cut_down": 605,
+  "lost_while_cut_down": 85,
+  "loss_pct_while_cut_down": 14.05,
+  "sent_while_cut_up": 1179,
+  "lost_while_cut_up": 99,
+  "loss_pct_while_cut_up": 8.397,
+  "mttr_s": 27.1,
+  "mttr_per_cut_s": [
+    27.1
+  ],
+  "disconnects": 2,
+  "reconnects": 2,
+  "publish_failed": 0,
+  "qos": 1
+}

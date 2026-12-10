@@ -1,0 +1,13 @@
+{
+  "run_id": "broker-sigterm",
+  "via": "edge",
+  "sent_ok": 1781,
+  "stored": 1781,
+  "lost": 0,
+  "loss_pct": 0.0,
+  "gaps": [],
+  "disconnects": 0,
+  "reconnects": 0,
+  "publish_failed": 0,
+  "qos": 1
+}
