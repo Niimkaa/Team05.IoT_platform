@@ -189,17 +189,24 @@ def main() -> int:
     print("\n7. Дэд бүтцийн үйлчилгээ ил байна уу")
 
     # 7.1 InfluxDB — --without-auth горим (Zero Trust-ийн илэрхий зөрчил)
+        # 7.1 InfluxDB — token-гүй SQL query хаагдсан эсэх
     try:
-        r = httpx.get(f"{a.influx}/health", timeout=6)
-        if r.status_code == 200:
-            record("InfluxDB танилтгүй уншигдана", FAIL,
-                   "InfluxDB нь --without-auth горимд ажиллаж байна "
-                   "— Лаб 7-т токен идэвхжүүлэх ёстой", "high")
-        else:
+        r = httpx.post(
+            f"{a.influx}/api/v3/query_sql",
+            json={"db": "cnc302", "q": "SELECT 1", "format": "json"},
+            timeout=6
+        )
+        if r.status_code in (401, 403):
             record("InfluxDB танилтгүй уншигдана", PASS, "")
+        elif r.status_code == 200:
+            record("InfluxDB танилтгүй уншигдана", FAIL,
+                   "Token-гүй SQL query зөвшөөрөгдөж байна", "high")
+        else:
+            record("InfluxDB танилтгүй уншигдана", WARN,
+                   f"Тодорхойгүй HTTP статус: {r.status_code}")
     except Exception:
-        record("InfluxDB танилтгүй уншигдана", PASS, "хандах боломжгүй")
-
+        record("InfluxDB танилтгүй уншигдана", WARN,
+               "InfluxDB-тэй холбогдож чадсангүй")
     # 7.2 Бүртгэл (registry) — ThingsBoard-ыг орлосон өөрсдийн үйлчилгээ.
     #     Лаб 2-т ЗОРИУДААР нээлттэй үлдээсэн: JIT `claim` нь хуваалцсан
     #     нууцгүйгээр ажиллана. Энэ бол мэдэгдэж буй цоорхой тул АНХААР

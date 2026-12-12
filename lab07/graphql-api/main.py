@@ -29,6 +29,7 @@ overlay: `docker compose -f docker-compose.yml -f docker-compose.tb.yml
 from __future__ import annotations
 
 import os
+import time
 from dataclasses import dataclass
 from typing import Optional
 
@@ -40,6 +41,7 @@ from strawberry.fastapi import GraphQLRouter
 # Хостоос: http://localhost:8090 / compose сүлжээн дотроос: http://registry:8090
 REGISTRY_URL = os.environ.get("REGISTRY_URL", "http://localhost:8090")
 INFLUX_URL = os.environ.get("INFLUX_URL", "http://localhost:8181")
+INFLUX_TOKEN  = os.environ.get("INFLUX_TOKEN","")
 INFLUX_DB = os.environ.get("INFLUX_DB", "cnc302")
 OIDC_ISSUER = os.environ.get("OIDC_ISSUER", "http://dex:5556/dex")
 
@@ -79,33 +81,75 @@ class Principal:
 
 
 # Zero Trust: токенгүй хүсэлт НЭГ Ч үүрэггүй. `whoami` л ажиллана,
-# өгөгдлийн талбар бүр татгалзана.
+# өгдлийн талбар бүр татгалзана.
 ANONYMOUS = Principal(subject="anonymous", roles=[])
 
 
-def decode_token(token: str) -> Principal:
-    """
-    OIDC токеныг задлан шинжилнэ.
+from jose import JWTError, jwt
 
-    # ⚠ САНААТАЙ ЭМЗЭГ БАЙДАЛ (Лаб 7-д засна) #1:
-    #   гарын үсгийг ШАЛГАХГҮЙ, `exp`-ийг ч шалгахгүй. Хэн ч дурын
-    #   claims бичээд admin болно. Лаб 7-ын Алхам 6-д үүнийг халдлагаар
-    #   нотолж, Алхам 7.1-д засна.
-    #
-    # TODO(оюутан): Dex-ийн JWKS-ээр гарын үсгийг шалгах (README 7.1):
-    #   jwks_uri-г {OIDC_ISSUER}/.well-known/openid-configuration-оос ав,
-    #   jwt.decode(token, jwks, algorithms=["RS256"], audience="cnc302",
-    #              issuer=OIDC_ISSUER, options={...})
-    """
-    from jose import jwt
-    claims = jwt.get_unverified_claims(token)   # ← ЭМЗЭГ
-    roles = claims.get("groups") or claims.get("roles") or ["viewer"]
+_JWKS = None
+_JWKS_AT = 0.0
+
+def _jwks(force: bool = False) -> dict:
+    """JWKS түлхүүрийг Discovery-гээс авч 5 минут кэшлэнэ."""
+    global _JWKS, _JWKS_AT
+
+    if force or _JWKS is None or time.time() - _JWKS_AT > 300:
+        conf = httpx.get(
+            f"{OIDC_ISSUER}/.well-known/openid-configuration",
+            timeout=10
+        ).json()
+
+        _JWKS = httpx.get(
+            conf["jwks_uri"], timeout=10
+        ).json()
+
+        _JWKS_AT = time.time()
+
+    return _JWKS
+
+
+_VERIFY = dict(
+    algorithms=["RS256"],
+    audience="cnc302",
+    issuer=OIDC_ISSUER,
+    options={
+        "require_exp": True,
+        "require_iss": True,
+        "require_aud": True,
+        "verify_at_hash": False,
+    },
+)
+
+
+def decode_token(token: str) -> Principal:
+    try:
+        claims = jwt.decode(token, _jwks(), **_VERIFY)
+    except JWTError:
+        # JWKS түлхүүр шинэчлэгдсэн байж болох тул нэг удаа дахин татна.
+        claims = jwt.decode(token, _jwks(force=True), **_VERIFY)
+
+    roles = claims.get("groups") or claims.get("roles")
+
+    if not roles:
+        email = claims.get("email", "").lower()
+
+        email_roles = {
+            "admin@cnc302.mn": "admin",
+            "operator@cnc302.mn": "operator",
+            "viewer@cnc302.mn": "viewer",
+        }
+
+        roles = [email_roles.get(email, "viewer")]
+
     if isinstance(roles, str):
         roles = [roles]
-    return Principal(subject=claims.get("sub", "unknown"), roles=list(roles),
-                     tenant=claims.get("tenant", "default"))
 
-
+    return Principal(
+        subject=claims.get("sub", "unknown"),
+        roles=list(roles),
+        tenant=claims.get("tenant", "default"),
+    )
 async def get_principal(authorization: Optional[str] = Header(None)) -> Principal:
     if not authorization:
         return ANONYMOUS
@@ -140,12 +184,15 @@ registry = RegistryClient(REGISTRY_URL)
 
 
 async def influx_sql(q: str) -> list[dict]:
+    headers = {"Authorization": f"Bearer {INFLUX_TOKEN}"}
     async with httpx.AsyncClient(timeout=30) as c:
-        r = await c.post(f"{INFLUX_URL}/api/v3/query_sql",
-                         json={"db": INFLUX_DB, "q": q, "format": "json"})
+        r = await c.post(
+            f"{INFLUX_URL}/api/v3/query_sql",
+            headers=headers,
+            json={"db": INFLUX_DB, "q": q, "format": "json"}
+        )
         r.raise_for_status()
         return r.json()
-
 
 # ─────────────────────────── GraphQL схем ───────────────────────────
 

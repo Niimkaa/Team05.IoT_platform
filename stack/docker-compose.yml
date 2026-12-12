@@ -104,7 +104,8 @@ services:
       - --object-store=file
       - --data-dir=/home/influxdb3/.influxdb3
       - --http-bind=0.0.0.0:8181
-      - --without-auth          # ЗӨВХӨН ЛАБОРАТОРИД. Лаб 7-д үүнийг шүүмжилнэ.
+      - --disable-authz=health
+     # - --without-auth          # ЗӨВХӨН ЛАБОРАТОРИД. Лаб 7-д үүнийг шүүмжилнэ.
     ports:
       - "8181:8181"
     volumes:
@@ -247,6 +248,7 @@ services:
       REGISTRY_URL: "http://registry:8090"
       INFLUX_URL: "http://influxdb:8181"
       INFLUX_DB: "cnc302"
+      INFLUX_TOKEN: "${INFLUX_TOKEN}"
       OIDC_ISSUER: "http://dex:5556/dex"
     ports:
       - "8000:8000"
