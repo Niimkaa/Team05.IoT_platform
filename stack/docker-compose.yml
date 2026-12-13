@@ -92,7 +92,7 @@ services:
   # эрхгүй болно. Иймээс influxdb3 хэрэглэгчийн өөрийн хавтсыг ашиглана
   # (зургийн ENV INFLUXDB3_DATA_DIR=/home/influxdb3/.influxdb3).
   influxdb:
-    image: influxdb:3.2-core
+    image: influxdb:3.3.0-core
     container_name: cnc302-influxdb
     profiles: [core]
     restart: unless-stopped
@@ -104,6 +104,7 @@ services:
       - --object-store=file
       - --data-dir=/home/influxdb3/.influxdb3
       - --http-bind=0.0.0.0:8181
+      - --admin-token-recovery-http-bind=127.0.0.1:8182
       - --disable-authz=health
      # - --without-auth          # ЗӨВХӨН ЛАБОРАТОРИД. Лаб 7-д үүнийг шүүмжилнэ.
     ports:
@@ -250,6 +251,9 @@ services:
       INFLUX_DB: "cnc302"
       INFLUX_TOKEN: "${INFLUX_TOKEN}"
       OIDC_ISSUER: "http://dex:5556/dex"
+      MQTT_HOST: "emqx"
+      MQTT_PORT: "1883"
+      MQTT_TOPIC: "cnc302/shutis/mhts/lab/+/telemetry"
     ports:
       - "8000:8000"
     depends_on:

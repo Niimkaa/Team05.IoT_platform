@@ -30,13 +30,18 @@ from __future__ import annotations
 
 import os
 import time
+import asyncio
+import json
+import threading
 from dataclasses import dataclass
 from typing import Optional
 
 import httpx
 import strawberry
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
 from strawberry.fastapi import GraphQLRouter
+
+import paho.mqtt.client as mqtt
 
 # Хостоос: http://localhost:8090 / compose сүлжээн дотроос: http://registry:8090
 REGISTRY_URL = os.environ.get("REGISTRY_URL", "http://localhost:8090")
@@ -250,6 +255,16 @@ def to_device(d: dict) -> Device:
 
 
 @strawberry.type
+class DeviceStats:
+    device: str
+    hours: int
+    avg_temperature: Optional[float]
+    max_temperature: Optional[float]
+    min_temperature: Optional[float]
+    sample_count: int
+
+
+@strawberry.type
 class Query:
     @strawberry.field
     async def whoami(self, info: strawberry.Info) -> str:
@@ -307,9 +322,44 @@ class Query:
                         temperature=r.get("temperature"),
                         vibration_rms=r.get("vibration_rms")) for r in rows]
 
-    # TODO(оюутан): `deviceStats(device: String!, hours: Int!)` талбар нэмнэ
-    #   — дундаж, хамгийн их, хамгийн бага температур, дээжийн тоог буцаана.
-    #   InfluxDB-д нэгтгэлийг хийлгэнэ (SQL-ийн avg/min/max), Python дээр биш.
+    @strawberry.field
+    async def device_stats(
+        self, info: strawberry.Info, device: str, hours: int
+    ) -> DeviceStats:
+        p: Principal = info.context["principal"]
+        p.require("telemetry:read")
+
+        if not 1 <= hours <= 8760:
+            raise HTTPException(400, "hours нь 1-8760 хооронд байх ёстой")
+
+        # SQL string literal дахь apostrophe-г escape хийнэ.
+        safe_device = device.replace("'", "''")
+
+        rows = await influx_sql(
+            "SELECT "
+            "AVG(temperature) AS avg_temperature, "
+            "MAX(temperature) AS max_temperature, "
+            "MIN(temperature) AS min_temperature, "
+            "COUNT(temperature) AS sample_count "
+            "FROM telemetry "
+            f"WHERE device = '{safe_device}' "
+            f"AND time > now() - INTERVAL '{hours} hours'"
+        )
+
+        row = rows[0] if rows else {}
+
+        def as_float(value):
+            return float(value) if value is not None else None
+
+        return DeviceStats(
+            device=device,
+            hours=hours,
+            avg_temperature=as_float(row.get("avg_temperature")),
+            max_temperature=as_float(row.get("max_temperature")),
+            min_temperature=as_float(row.get("min_temperature")),
+            sample_count=int(row.get("sample_count") or 0),
+        )
+
 
 
 @strawberry.type
@@ -377,3 +427,92 @@ async def rest_devices(principal: Principal = Depends(get_principal),
             "devices": [{"id": d["id"], "name": d["id"],
                          "state": d.get("state")}
                         for d in data.get("devices", [])]}
+
+
+# ───────────────────── MQTT → WebSocket (Lab 07) ─────────────────────
+
+MQTT_HOST = os.environ.get("MQTT_HOST", "localhost")
+MQTT_PORT = int(os.environ.get("MQTT_PORT", "1883"))
+MQTT_TOPIC = os.environ.get(
+    "MQTT_TOPIC", "cnc302/shutis/mhts/lab/+/telemetry"
+)
+
+
+@app.websocket("/ws/telemetry")
+async def websocket_telemetry(websocket: WebSocket):
+    await websocket.accept()
+    client = None
+
+    try:
+        # Эхний WebSocket мессежээр Bearer JWT авна.
+        token = await asyncio.wait_for(websocket.receive_text(), timeout=10)
+        if token.lower().startswith("bearer "):
+            token = token.split(" ", 1)[1].strip()
+
+        try:
+            principal = decode_token(token)
+            principal.require("telemetry:read")
+        except Exception:
+            await websocket.close(code=1008, reason="Authentication failed")
+            return
+
+        loop = asyncio.get_running_loop()
+        messages: asyncio.Queue = asyncio.Queue(maxsize=100)
+        connected = threading.Event()
+
+        def enqueue(payload):
+            if messages.full():
+                return
+            messages.put_nowait(payload)
+
+        def on_connect(mqtt_client, userdata, flags, reason_code, properties):
+            if reason_code == 0:
+                mqtt_client.subscribe(MQTT_TOPIC, qos=0)
+                connected.set()
+
+        def on_message(mqtt_client, userdata, msg):
+            try:
+                payload = json.loads(msg.payload.decode("utf-8"))
+                item = {"topic": msg.topic, "data": payload}
+                loop.call_soon_threadsafe(enqueue, item)
+            except (ValueError, UnicodeDecodeError, RuntimeError):
+                pass
+
+        client = mqtt.Client(
+            mqtt.CallbackAPIVersion.VERSION2,
+            client_id=f"lab07-ws-{os.getpid()}-{time.time_ns()}",
+            protocol=mqtt.MQTTv5,
+        )
+        client.on_connect = on_connect
+        client.on_message = on_message
+
+        await asyncio.to_thread(client.connect, MQTT_HOST, MQTT_PORT, 30)
+        client.loop_start()
+
+        if not await asyncio.to_thread(connected.wait, 10):
+            await websocket.close(code=1011, reason="MQTT connection failed")
+            return
+
+        await websocket.send_json({"type": "ready", "topic": MQTT_TOPIC})
+
+        while True:
+            item = await messages.get()
+            await websocket.send_json(item)
+
+    except asyncio.TimeoutError:
+        await websocket.close(code=1008, reason="JWT timeout")
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        try:
+            await websocket.close(code=1011, reason="WebSocket error")
+        except Exception:
+            pass
+    finally:
+        if client is not None:
+            try:
+                client.disconnect()
+                client.loop_stop()
+            except Exception:
+                pass
+
