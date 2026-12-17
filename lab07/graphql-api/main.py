@@ -29,17 +29,24 @@ overlay: `docker compose -f docker-compose.yml -f docker-compose.tb.yml
 from __future__ import annotations
 
 import os
+import time
+import asyncio
+import json
+import threading
 from dataclasses import dataclass
 from typing import Optional
 
 import httpx
 import strawberry
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
 from strawberry.fastapi import GraphQLRouter
+
+import paho.mqtt.client as mqtt
 
 # Хостоос: http://localhost:8090 / compose сүлжээн дотроос: http://registry:8090
 REGISTRY_URL = os.environ.get("REGISTRY_URL", "http://localhost:8090")
 INFLUX_URL = os.environ.get("INFLUX_URL", "http://localhost:8181")
+INFLUX_TOKEN  = os.environ.get("INFLUX_TOKEN","")
 INFLUX_DB = os.environ.get("INFLUX_DB", "cnc302")
 OIDC_ISSUER = os.environ.get("OIDC_ISSUER", "http://dex:5556/dex")
 
@@ -79,33 +86,75 @@ class Principal:
 
 
 # Zero Trust: токенгүй хүсэлт НЭГ Ч үүрэггүй. `whoami` л ажиллана,
-# өгөгдлийн талбар бүр татгалзана.
+# өгдлийн талбар бүр татгалзана.
 ANONYMOUS = Principal(subject="anonymous", roles=[])
 
 
-def decode_token(token: str) -> Principal:
-    """
-    OIDC токеныг задлан шинжилнэ.
+from jose import JWTError, jwt
 
-    # ⚠ САНААТАЙ ЭМЗЭГ БАЙДАЛ (Лаб 7-д засна) #1:
-    #   гарын үсгийг ШАЛГАХГҮЙ, `exp`-ийг ч шалгахгүй. Хэн ч дурын
-    #   claims бичээд admin болно. Лаб 7-ын Алхам 6-д үүнийг халдлагаар
-    #   нотолж, Алхам 7.1-д засна.
-    #
-    # TODO(оюутан): Dex-ийн JWKS-ээр гарын үсгийг шалгах (README 7.1):
-    #   jwks_uri-г {OIDC_ISSUER}/.well-known/openid-configuration-оос ав,
-    #   jwt.decode(token, jwks, algorithms=["RS256"], audience="cnc302",
-    #              issuer=OIDC_ISSUER, options={...})
-    """
-    from jose import jwt
-    claims = jwt.get_unverified_claims(token)   # ← ЭМЗЭГ
-    roles = claims.get("groups") or claims.get("roles") or ["viewer"]
+_JWKS = None
+_JWKS_AT = 0.0
+
+def _jwks(force: bool = False) -> dict:
+    """JWKS түлхүүрийг Discovery-гээс авч 5 минут кэшлэнэ."""
+    global _JWKS, _JWKS_AT
+
+    if force or _JWKS is None or time.time() - _JWKS_AT > 300:
+        conf = httpx.get(
+            f"{OIDC_ISSUER}/.well-known/openid-configuration",
+            timeout=10
+        ).json()
+
+        _JWKS = httpx.get(
+            conf["jwks_uri"], timeout=10
+        ).json()
+
+        _JWKS_AT = time.time()
+
+    return _JWKS
+
+
+_VERIFY = dict(
+    algorithms=["RS256"],
+    audience="cnc302",
+    issuer=OIDC_ISSUER,
+    options={
+        "require_exp": True,
+        "require_iss": True,
+        "require_aud": True,
+        "verify_at_hash": False,
+    },
+)
+
+
+def decode_token(token: str) -> Principal:
+    try:
+        claims = jwt.decode(token, _jwks(), **_VERIFY)
+    except JWTError:
+        # JWKS түлхүүр шинэчлэгдсэн байж болох тул нэг удаа дахин татна.
+        claims = jwt.decode(token, _jwks(force=True), **_VERIFY)
+
+    roles = claims.get("groups") or claims.get("roles")
+
+    if not roles:
+        email = claims.get("email", "").lower()
+
+        email_roles = {
+            "admin@cnc302.mn": "admin",
+            "operator@cnc302.mn": "operator",
+            "viewer@cnc302.mn": "viewer",
+        }
+
+        roles = [email_roles.get(email, "viewer")]
+
     if isinstance(roles, str):
         roles = [roles]
-    return Principal(subject=claims.get("sub", "unknown"), roles=list(roles),
-                     tenant=claims.get("tenant", "default"))
 
-
+    return Principal(
+        subject=claims.get("sub", "unknown"),
+        roles=list(roles),
+        tenant=claims.get("tenant", "default"),
+    )
 async def get_principal(authorization: Optional[str] = Header(None)) -> Principal:
     if not authorization:
         return ANONYMOUS
@@ -140,12 +189,15 @@ registry = RegistryClient(REGISTRY_URL)
 
 
 async def influx_sql(q: str) -> list[dict]:
+    headers = {"Authorization": f"Bearer {INFLUX_TOKEN}"}
     async with httpx.AsyncClient(timeout=30) as c:
-        r = await c.post(f"{INFLUX_URL}/api/v3/query_sql",
-                         json={"db": INFLUX_DB, "q": q, "format": "json"})
+        r = await c.post(
+            f"{INFLUX_URL}/api/v3/query_sql",
+            headers=headers,
+            json={"db": INFLUX_DB, "q": q, "format": "json"}
+        )
         r.raise_for_status()
         return r.json()
-
 
 # ─────────────────────────── GraphQL схем ───────────────────────────
 
@@ -200,6 +252,16 @@ def to_device(d: dict) -> Device:
                   type=str(d.get("label") or "device"),
                   label=d.get("label"), state=d.get("state"),
                   fw_version=d.get("fw_version"), last_seen=d.get("last_seen"))
+
+
+@strawberry.type
+class DeviceStats:
+    device: str
+    hours: int
+    avg_temperature: Optional[float]
+    max_temperature: Optional[float]
+    min_temperature: Optional[float]
+    sample_count: int
 
 
 @strawberry.type
@@ -260,9 +322,44 @@ class Query:
                         temperature=r.get("temperature"),
                         vibration_rms=r.get("vibration_rms")) for r in rows]
 
-    # TODO(оюутан): `deviceStats(device: String!, hours: Int!)` талбар нэмнэ
-    #   — дундаж, хамгийн их, хамгийн бага температур, дээжийн тоог буцаана.
-    #   InfluxDB-д нэгтгэлийг хийлгэнэ (SQL-ийн avg/min/max), Python дээр биш.
+    @strawberry.field
+    async def device_stats(
+        self, info: strawberry.Info, device: str, hours: int
+    ) -> DeviceStats:
+        p: Principal = info.context["principal"]
+        p.require("telemetry:read")
+
+        if not 1 <= hours <= 8760:
+            raise HTTPException(400, "hours нь 1-8760 хооронд байх ёстой")
+
+        # SQL string literal дахь apostrophe-г escape хийнэ.
+        safe_device = device.replace("'", "''")
+
+        rows = await influx_sql(
+            "SELECT "
+            "AVG(temperature) AS avg_temperature, "
+            "MAX(temperature) AS max_temperature, "
+            "MIN(temperature) AS min_temperature, "
+            "COUNT(temperature) AS sample_count "
+            "FROM telemetry "
+            f"WHERE device = '{safe_device}' "
+            f"AND time > now() - INTERVAL '{hours} hours'"
+        )
+
+        row = rows[0] if rows else {}
+
+        def as_float(value):
+            return float(value) if value is not None else None
+
+        return DeviceStats(
+            device=device,
+            hours=hours,
+            avg_temperature=as_float(row.get("avg_temperature")),
+            max_temperature=as_float(row.get("max_temperature")),
+            min_temperature=as_float(row.get("min_temperature")),
+            sample_count=int(row.get("sample_count") or 0),
+        )
+
 
 
 @strawberry.type
@@ -330,3 +427,92 @@ async def rest_devices(principal: Principal = Depends(get_principal),
             "devices": [{"id": d["id"], "name": d["id"],
                          "state": d.get("state")}
                         for d in data.get("devices", [])]}
+
+
+# ───────────────────── MQTT → WebSocket (Lab 07) ─────────────────────
+
+MQTT_HOST = os.environ.get("MQTT_HOST", "localhost")
+MQTT_PORT = int(os.environ.get("MQTT_PORT", "1883"))
+MQTT_TOPIC = os.environ.get(
+    "MQTT_TOPIC", "cnc302/shutis/mhts/lab/+/telemetry"
+)
+
+
+@app.websocket("/ws/telemetry")
+async def websocket_telemetry(websocket: WebSocket):
+    await websocket.accept()
+    client = None
+
+    try:
+        # Эхний WebSocket мессежээр Bearer JWT авна.
+        token = await asyncio.wait_for(websocket.receive_text(), timeout=10)
+        if token.lower().startswith("bearer "):
+            token = token.split(" ", 1)[1].strip()
+
+        try:
+            principal = decode_token(token)
+            principal.require("telemetry:read")
+        except Exception:
+            await websocket.close(code=1008, reason="Authentication failed")
+            return
+
+        loop = asyncio.get_running_loop()
+        messages: asyncio.Queue = asyncio.Queue(maxsize=100)
+        connected = threading.Event()
+
+        def enqueue(payload):
+            if messages.full():
+                return
+            messages.put_nowait(payload)
+
+        def on_connect(mqtt_client, userdata, flags, reason_code, properties):
+            if reason_code == 0:
+                mqtt_client.subscribe(MQTT_TOPIC, qos=0)
+                connected.set()
+
+        def on_message(mqtt_client, userdata, msg):
+            try:
+                payload = json.loads(msg.payload.decode("utf-8"))
+                item = {"topic": msg.topic, "data": payload}
+                loop.call_soon_threadsafe(enqueue, item)
+            except (ValueError, UnicodeDecodeError, RuntimeError):
+                pass
+
+        client = mqtt.Client(
+            mqtt.CallbackAPIVersion.VERSION2,
+            client_id=f"lab07-ws-{os.getpid()}-{time.time_ns()}",
+            protocol=mqtt.MQTTv5,
+        )
+        client.on_connect = on_connect
+        client.on_message = on_message
+
+        await asyncio.to_thread(client.connect, MQTT_HOST, MQTT_PORT, 30)
+        client.loop_start()
+
+        if not await asyncio.to_thread(connected.wait, 10):
+            await websocket.close(code=1011, reason="MQTT connection failed")
+            return
+
+        await websocket.send_json({"type": "ready", "topic": MQTT_TOPIC})
+
+        while True:
+            item = await messages.get()
+            await websocket.send_json(item)
+
+    except asyncio.TimeoutError:
+        await websocket.close(code=1008, reason="JWT timeout")
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        try:
+            await websocket.close(code=1011, reason="WebSocket error")
+        except Exception:
+            pass
+    finally:
+        if client is not None:
+            try:
+                client.disconnect()
+                client.loop_stop()
+            except Exception:
+                pass
+

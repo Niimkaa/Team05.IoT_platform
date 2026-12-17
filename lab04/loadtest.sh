@@ -76,6 +76,12 @@ case "$TARGET" in
   *) echo "--target нь edge эсвэл cloud байх ёстой (өгсөн: $TARGET)" >&2; exit 1 ;;
 esac
 
+if [ "$TARGET" = "cloud" ]; then
+  BENCH_NETWORK="cnc302-cloud_default"
+else
+  BENCH_NETWORK="host"
+fi
+
 MODE="${1:?горим: conn|pub|sub|ramp}"
 HOST="${2:?брокерийн хаяг}"
 
@@ -92,7 +98,7 @@ BENCH_NAME="cnc302-bench-$$"
 
 run_bench() {
   if have_docker; then
-    docker run --rm --name "$BENCH_NAME" --network host \
+    docker run --rm --name "$BENCH_NAME" --network "$BENCH_NETWORK" \
       --ulimit nofile=65535:65535 "$IMAGE" "$@"
   else
     emqtt_bench "$@"
@@ -104,7 +110,7 @@ run_bench() {
 run_bench_for() {
   local secs="$1"; shift
   if have_docker; then
-    timeout "$secs" docker run --rm --name "$BENCH_NAME" --network host \
+    timeout "$secs" docker run --rm --name "$BENCH_NAME" --network "$BENCH_NETWORK" \
       --ulimit nofile=65535:65535 "$IMAGE" "$@" || true
     docker rm -f "$BENCH_NAME" >/dev/null 2>&1 || true
   else
@@ -129,6 +135,12 @@ wire_bytes() {
 # Брокер TCP түвшинд хариулж байна уу? Ханасан брокер шинэ холболт авахаа
 # больдог — тэр үед ramp-ыг цаашид үргэлжлүүлэх нь утгагүй.
 broker_alive() {
+  if [ "$TARGET" = "cloud" ]; then
+    docker exec cnc302-emqx emqx ctl listeners 2>/dev/null |
+      awk '/tcp:default/{found=1} found && /running[[:space:]]*:[[:space:]]*true/{ok=1} END{exit !ok}'
+    return $?
+  fi
+
   if timeout 4 bash -c "exec 3<>/dev/tcp/$HOST/$PORT" 2>/dev/null; then
     return 0
   fi
@@ -198,7 +210,7 @@ case "$MODE" in
       echo "  Сэдэв гүүрийн 'out' дүрэмд багтвал ижил хэмжээ Pi-гаас өгсөх урсгал"
       echo "  (uplink)-аар үүл рүү дахин гарна (100 Mb/s-ийн аль хэсэг вэ?)."
     fi
-    run_bench pub -h "$HOST" -p "$PORT" -c "$N" -i 10 -I "$INTERVAL_MS" \
+    run_bench pub -A true -h "$HOST" -p "$PORT" -c "$N" -i 10 -I "$INTERVAL_MS" \
       -t "$TOPIC" -s "$PAYLOAD_SIZE" -q "$QOS"
     ;;
 

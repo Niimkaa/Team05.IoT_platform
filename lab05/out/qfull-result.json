@@ -1,0 +1,33 @@
+{
+  "run_id": "qfull",
+  "via": "edge",
+  "sent_ok": 2376,
+  "stored": 2376,
+  "lost": 0,
+  "loss_pct": 0.0,
+  "gaps": [],
+  "bridge_down_events": 38,
+  "bridge_down_seconds": 215.5,
+  "sent_while_bridge_down": 0,
+  "lost_while_bridge_down": 0,
+  "loss_pct_while_bridge_down": 0.0,
+  "sent_while_bridge_up": 2376,
+  "lost_while_bridge_up": 0,
+  "loss_pct_while_bridge_up": 0.0,
+  "cut_down_events": 1,
+  "cut_down_seconds": 120.2,
+  "sent_while_cut_down": 1189,
+  "lost_while_cut_down": 0,
+  "loss_pct_while_cut_down": 0.0,
+  "sent_while_cut_up": 1187,
+  "lost_while_cut_up": 0,
+  "loss_pct_while_cut_up": 0.0,
+  "mttr_s": -0.1,
+  "mttr_per_cut_s": [
+    -0.1
+  ],
+  "disconnects": 0,
+  "reconnects": 0,
+  "publish_failed": 0,
+  "qos": 1
+}

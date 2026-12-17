@@ -8,3 +8,4 @@ uvicorn[standard]>=0.32
 strawberry-graphql[fastapi]>=0.248
 httpx>=0.27
 python-jose[cryptography]>=3.3
+paho-mqtt>=2.1.0

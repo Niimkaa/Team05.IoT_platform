@@ -19,7 +19,7 @@ CNC302 Лаб 4 — Ачааллын тестийн үеийн үзүүлэлт�
               $SYS/broker/publish/messages/dropped
               $SYS/broker/store/messages/count        (messages/stored нь хуучирсан)
             $SYS нь sys_interval тутам (анхдагч 10 с) шинэчлэгдэнэ.
-  · cloud → EMQX 5 REST API: /api/v5/stats, /api/v5/metrics (?aggregate=true)
+  · cloud → EMQX 5 Docker CLI: emqx ctl broker stats / metrics
 
 EMQX REST API-д 5.0-оос хойш самбарын нэр/нууц үгээр Basic auth ХИЙХ
 БОЛОМЖГҮЙ. Хоёр аргын нэгийг ашиглана:
@@ -56,7 +56,6 @@ import threading
 import time
 from datetime import datetime, timezone
 
-import requests
 
 FIELDS = [
     "ts", "elapsed_s", "target", "label",
@@ -81,51 +80,59 @@ TRACKED = ("emqx", "mosquitto", "influxdb")
 EDGE_RAM_WARN_MIB = 150
 
 
-# ─────────────────────────── EMQX REST API ───────────────────────────
+# ─────────────────────────── EMQX Docker CLI ───────────────────────────
 
 class Emqx:
-    """EMQX 5 REST API. API түлхүүр байвал Basic, эс бөгөөс /login → Bearer."""
+    """EMQX 5-ийн broker stats/metrics-ийг Docker CLI-аар уншина."""
 
-    def __init__(self, base: str, key: str, secret: str, user: str, password: str):
-        self.base = base.rstrip("/") + "/api/v5"
-        self.key, self.secret = key, secret
-        self.user, self.password = user, password
-        self.token: str | None = None
+    def __init__(self, container: str):
+        self.container = container
 
-    def _get(self, path: str):
-        kw: dict = {"timeout": 4, "params": {"aggregate": "true"}}
-        if self.key:
-            kw["auth"] = (self.key, self.secret)
-        else:
-            if not self.token:
-                r = requests.post(f"{self.base}/login", timeout=4,
-                                  json={"username": self.user,
-                                        "password": self.password})
-                r.raise_for_status()
-                self.token = r.json()["token"]
-            kw["headers"] = {"Authorization": f"Bearer {self.token}"}
-        r = requests.get(f"{self.base}{path}", **kw)
-        if r.status_code == 401 and not self.key:
-            self.token = None               # хугацаа дууссан token → дахин нэвтэрнэ
-        r.raise_for_status()
-        d = r.json()
-        return d[0] if isinstance(d, list) else d
+    def _read_group(self, group: str) -> dict:
+        cmd = [
+            "docker", "exec", self.container,
+            "emqx", "ctl", "broker", group
+        ]
+        r = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=8
+        )
+        # Зарим EMQX CLI stdout-д үр дүн хэвлэсэн ч exit code=1 буцаадаг.
+        # stdout байгаа бол бодит хэмжилтийн утгуудыг ашиглана.
+        if not r.stdout.strip():
+            detail = r.stderr.strip() or f"exit code={r.returncode}"
+            raise RuntimeError(f"docker exec амжилтгүй: {detail}")
+
+        result = {}
+        for line in r.stdout.splitlines():
+            if ":" not in line:
+                continue
+            key, _, value = line.partition(":")
+            key, value = key.strip(), value.strip()
+            if key and value:
+                try:
+                    result[key] = int(value)
+                except ValueError:
+                    result[key] = value
+        return result
 
     def metrics(self) -> dict:
         out = {k: "" for k in FIELDS if k.startswith("emqx_")}
         try:
-            st = self._get("/stats")
+            st = self._read_group("stats")
+            me = self._read_group("metrics")
+
             out["emqx_connections"] = st.get("connections.count", "")
             out["emqx_live_connections"] = st.get("live_connections.count", "")
             out["emqx_topics"] = st.get("topics.count", "")
             out["emqx_subscriptions"] = st.get("subscriptions.count", "")
             out["emqx_retained"] = st.get("retained.count", "")
-            me = self._get("/metrics")
             out["emqx_msg_received"] = me.get("messages.received", "")
             out["emqx_msg_sent"] = me.get("messages.sent", "")
             out["emqx_msg_dropped"] = me.get("messages.dropped", "")
+
         except Exception as exc:  # noqa: BLE001
-            print(f"  EMQX API алдаа: {exc}", file=sys.stderr)
+            print(f"  EMQX Docker CLI алдаа: {exc}", file=sys.stderr)
+
         return out
 
 
@@ -333,27 +340,17 @@ def main() -> int:
     p.add_argument("--mqtt-port", type=int, default=1883)
     p.add_argument("--mqtt-user", default=os.environ.get("MQTT_USERNAME"))
     p.add_argument("--mqtt-password", default=os.environ.get("MQTT_PASSWORD"))
-    # EMQX
-    p.add_argument("--emqx", default=None,
-                   help=("EMQX-ийн самбарын хаяг. cloud дээр анхдагч "
-                         "http://localhost:18083; edge дээр өгөхгүй бол EMQX-ийг "
-                         "асуухгүй (жишээ: http://192.168.1.100:18083)"))
+    # EMQX cloud broker (Docker CLI)
+    p.add_argument("--emqx-container",
+                   default=os.environ.get("EMQX_CONTAINER", "cnc302-emqx"),
+                   help="EMQX контейнерын нэр (анхдагч: cnc302-emqx)")
     p.add_argument("--no-emqx", action="store_true",
-                   help="EMQX-ийн REST API-г огт асуухгүй")
-    p.add_argument("--emqx-key", default=os.environ.get("EMQX_API_KEY", ""),
-                   help="EMQX API key (System → API Key); анхдагч $EMQX_API_KEY")
-    p.add_argument("--emqx-secret", default=os.environ.get("EMQX_API_SECRET", ""))
-    p.add_argument("--emqx-user", default="admin",
-                   help="API key байхгүй үед /api/v5/login-д өгөх самбарын хэрэглэгч")
-    p.add_argument("--emqx-password",
-                   default=os.environ.get("EMQX_DASHBOARD_PASSWORD", "public"))
+                   help="EMQX broker-ийн үзүүлэлт уншихгүй")
     p.add_argument("--outdir", default="measurements")
     a = p.parse_args()
 
     target = a.target or detect_target()
-    emqx_url = a.emqx or ("http://localhost:18083" if target == "cloud" else None)
-    emqx = None if (a.no_emqx or not emqx_url) else Emqx(
-        emqx_url, a.emqx_key, a.emqx_secret, a.emqx_user, a.emqx_password)
+    emqx = None if (a.no_emqx or target != "cloud") else Emqx(a.emqx_container)
 
     mosq = None
     if target == "edge":
@@ -371,7 +368,8 @@ def main() -> int:
     path = os.path.join(a.outdir, f"loadtest-{target}-{a.label}-{stamp}.csv")
 
     print(f"→ Зорилт: {target}  ({'Raspberry Pi 3B — ирмэг' if target == 'edge' else 'зөөврийн компьютер — үүл'})")
-    print(f"→ Брокерын үзүүлэлт: {'mosquitto $SYS @ ' + a.mqtt_host if target == 'edge' else 'EMQX REST @ ' + str(emqx_url)}")
+    broker_desc = f"mosquitto $SYS @ {a.mqtt_host}" if target == "edge" else f"EMQX Docker CLI @ {a.emqx_container}"
+    print(f"→ Брокерын үзүүлэлт: {broker_desc}")
     print(f"→ {a.seconds:.0f} сек, {a.interval:.0f} сек тутам, интерфейс {iface} → {path}")
     if target == "edge":
         print(f"→ Сул RAM {EDGE_RAM_WARN_MIB} MiB-ээс доош орвол, swap идэвхжвэл эсвэл "

@@ -1,0 +1,13 @@
+{
+  "run_id": "broker30",
+  "via": "edge",
+  "sent_ok": 1783,
+  "stored": 1783,
+  "lost": 0,
+  "loss_pct": 0.0,
+  "gaps": [],
+  "disconnects": 0,
+  "reconnects": 0,
+  "publish_failed": 0,
+  "qos": 1
+}
